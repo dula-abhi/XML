@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Colombo Shipping XML Generator</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #0b1c2d;
+            color: #fff;
+            padding: 40px;
+        }
+
+        h1 {
+            color: #38bdf8;
+        }
+
+        .card {
+            background: #12263a;
+            padding: 25px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            box-shadow: 0 0 20px rgba(0,0,0,0.5);
+        }
+
+        input, button {
+            padding: 10px 15px;
+            margin-top: 10px;
+            border: none;
+            border-radius: 6px;
+        }
+
+        button {
+            background: #0ea5e9;
+            color: white;
+            cursor: pointer;
+            margin-right: 10px;
+        }
+
+        button:hover {
+            background: #0284c7;
+        }
+
+        textarea {
+            width: 100%;
+            height: 450px;
+            background: #000;
+            color: #00ff88;
+            padding: 15px;
+            border-radius: 6px;
+            border: none;
+            font-family: monospace;
+            font-size: 13px;
+        }
+
+        .note-box {
+            background: #78350f;
+            padding: 12px;
+            border-radius: 6px;
+            margin-top: 15px;
+            color: #facc15;
+        }
+
+        .error-box {
+            background: #7f1d1d;
+            padding: 12px;
+            border-radius: 6px;
+            margin-top: 15px;
+            color: #f87171;
+        }
+
+        .success {
+            color: #22c55e;
+            margin-top: 10px;
+        }
+    </style>
+</head>
+<body>
+
+<h1>Colombo Shipping XML Generator</h1>
+
+<div class="card">
+    <input type="file" id="excelFile" accept=".xlsx,.xls">
+    <br>
+    <button onclick="generateXML()">Generate XML</button>
+    <button onclick="copyXML()">Copy XML</button>
+
+    <div id="message" class="success"></div>
+    <div id="errorContainer"></div>
+    <div id="noteContainer"></div>
+</div>
+
+<div class="card">
+    <h3>Generated XML Output</h3>
+    <textarea id="output"></textarea>
+</div>
+
+<script>
+
+let specialCharDetected = false;
+let duplicateDetected = false;
+let zeroPackageDetected = false;
+
+function cleanDescription(text) {
+
+    if(!text) return "";
+
+    if(text.includes("&") || text.includes("@")) {
+        specialCharDetected = true;
+    }
+
+    text = text.replace(/&/g, "AND");
+    text = text.replace(/@/g, "AT");
+
+    return text.trim();
+}
+
+function generateXML() {
+
+    specialCharDetected = false;
+    duplicateDetected = false;
+    zeroPackageDetected = false;
+
+    const file = document.getElementById("excelFile").files[0];
+    const errorDiv = document.getElementById("errorContainer");
+    const noteDiv = document.getElementById("noteContainer");
+    const messageDiv = document.getElementById("message");
+
+    errorDiv.innerHTML = "";
+    noteDiv.innerHTML = "";
+    messageDiv.innerText = "";
+
+    if (!file) {
+        alert("Please upload Excel file");
+        return;
+    }
+
+    const reader = new FileReader();
+
+    reader.onload = function(e) {
+
+        const data = new Uint8Array(e.target.result);
+        const workbook = XLSX.read(data, {type: 'array'});
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        const json = XLSX.utils.sheet_to_json(sheet, {header:1});
+
+        let xmlOutput = "";
+        let totalPackages = 0;
+        let totalWeight = 0;
+        let totalCBM = 0;
+        let containerCount = 0;
+
+        let descriptionMap = {};
+        let errors = [];
+        let containerSet = new Set();
+
+        for(let i = 2; i < json.length; i++) {
+
+            if(!json[i] || !json[i][1]) continue;
+
+            let rowNumber = i + 1;
+
+            let ctn = (json[i][1] || "").toString().trim();
+            let typeRaw = (json[i][2] || "").toString().trim();
+            let packages = parseInt(json[i][3]) || 0;
+            let weight = parseFloat(json[i][4]) || 0;
+            let descRaw = (json[i][5] || "").toString();
+            let cbm = parseFloat(json[i][6]) || 0;
+
+            // Duplicate detection
+            if(containerSet.has(ctn)) {
+                duplicateDetected = true;
+                errors.push("Row " + rowNumber + " - Duplicate Container: " + ctn);
+                continue;
+            }
+            containerSet.add(ctn);
+
+            // Zero package detection
+            if(packages === 0) {
+                zeroPackageDetected = true;
+                errors.push("Row " + rowNumber + " - ZERO Packages: " + ctn);
+            }
+
+            let desc = cleanDescription(descRaw);
+
+            let type = "";
+
+            if(typeRaw === "20" || typeRaw === "20FT" || typeRaw === "20GP") {
+                type = "20GP";
+            }
+            else if(typeRaw === "40" || typeRaw === "40FT" || typeRaw === "45G0") {
+                type = "45G0";
+            }
+            else {
+                errors.push("Row " + rowNumber + " - Invalid Container Type: " + typeRaw);
+                continue;
+            }
+
+            containerCount++;
+            totalPackages += packages;
+            totalWeight += weight;
+            totalCBM += cbm;
+
+            xmlOutput += `<ctn_segment>
+<Ctn_reference>${ctn}</Ctn_reference>
+<Number_of_packages>${packages}</Number_of_packages>
+<Type_of_container>${type}</Type_of_container>
+<Empty_Full>01</Empty_Full>
+<Marks1/>
+</ctn_segment>
+`;
+
+            if(!descriptionMap[desc])
+                descriptionMap[desc] = [];
+
+            descriptionMap[desc].push(ctn);
+        }
+
+        // If container type errors or duplicates → stop XML
+        if(errors.some(e => e.includes("Invalid Container Type") || e.includes("Duplicate"))) {
+
+            let errorHTML = '<div class="error-box"><b>Critical Errors Found:</b><br>';
+            errors.forEach(err => {
+                if(err.includes("Invalid") || err.includes("Duplicate"))
+                    errorHTML += err + "<br>";
+            });
+            errorHTML += "</div>";
+
+            errorDiv.innerHTML = errorHTML;
+            document.getElementById("output").value = "";
+            return;
+        }
+
+        let goodsDescription = "TS CARGO TO MALE VIA CMB\n";
+
+        for(let desc in descriptionMap) {
+            goodsDescription += desc + " - " + descriptionMap[desc].join(", ") + "\n";
+        }
+
+        let formattedCBM = totalCBM > 0 ? totalCBM.toFixed(2) : "00.00";
+
+        xmlOutput += `<Goods_segment>
+<Number_of_packages>${totalPackages}</Number_of_packages>
+<Package_type_code>PK</Package_type_code>
+<Gross_mass>${totalWeight.toFixed(2)}</Gross_mass>
+<Shipping_marks></Shipping_marks>
+<Goods_description>${goodsDescription}</Goods_description>
+<Volume_in_cubic_meters>${formattedCBM}</Volume_in_cubic_meters>
+<Num_of_ctn_for_this_bol>${containerCount.toString().padStart(2,'0')}</Num_of_ctn_for_this_bol>
+<Information/>
+</Goods_segment>`;
+
+        document.getElementById("output").value = xmlOutput;
+
+        let notes = "";
+
+        if(specialCharDetected)
+            notes += "• '&' replaced with 'AND' and '@' replaced with 'AT'.<br>";
+
+        if(zeroPackageDetected)
+            notes += "• Some containers have ZERO packages. Please verify.<br>";
+
+        if(notes !== "")
+            noteDiv.innerHTML = '<div class="note-box"><b>Notes:</b><br>' + notes + '</div>';
+
+        messageDiv.innerText = "XML Generated Successfully";
+    };
+
+    reader.readAsArrayBuffer(file);
+}
+
+function copyXML() {
+
+    const textarea = document.getElementById("output");
+
+    if (!textarea.value) {
+        alert("No XML to copy");
+        return;
+    }
+
+    navigator.clipboard.writeText(textarea.value);
+    document.getElementById("message").innerText = "XML Copied to Clipboard";
+}
+
+</script>
+
+</body>
+</html>
